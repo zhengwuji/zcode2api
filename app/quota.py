@@ -1,6 +1,10 @@
-"""ZCode 额度 / 余额 / 用量查询，以及账号状态判定。
+"""ZCode 额度 / 余额 / 用量查询，以及账号状态判定与告警触发。
 
-在查询基础上提供「额度用完自动标记 exhausted」的监控能力。
+优化：
+- 复用共享 HTTP 连接池（支持单账号独立代理与全局代理）
+- 每账号携带独立 X-Device-Mid
+- 同一账号支持防抖刷新（避免高并发流结束时重复刷屏查询）
+- 自动检测低额度与 JWT 即将过期事件并通知告警模块
 """
 
 from __future__ import annotations
@@ -11,31 +15,25 @@ import time
 import httpx
 
 from . import logs, settings
+from .http_client import http_pool
 from .models import Account, Status
 from .store import store
 
+_last_debounced_refresh: dict[str, float] = {}
+
 
 def _auth_headers(account: Account) -> dict:
-    mid = ""
-    try:
-        from proxy.account_info import get_device_mid
-        mid = get_device_mid()
-    except Exception:
-        pass
-
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "ZCode/3.14.0",
+        "User-Agent": settings.USER_AGENT,
         "X-ZCode-App-Version": "3.14.0",
         "HTTP-Referer": "https://zcode.z.ai",
         "X-Title": "Z Code@cli",
         "X-Platform": "win32-x64",
         "X-Release-Channel": "stable",
         "X-Client-Language": "zh-CN",
+        "X-Device-Mid": account.ensure_device_mid(),
     }
-    if mid:
-        headers["X-Device-Mid"] = mid
-
     if account.mode == "jwt" and account.jwt_token:
         headers["Authorization"] = f"Bearer {account.jwt_token}"
     elif account.api_key:
@@ -44,40 +42,60 @@ def _auth_headers(account: Account) -> dict:
     return headers
 
 
-async def fetch_quota(account: Account) -> dict:
-    """拉取单个账号的 方案 / 余额 / 用量，写回账号状态并持久化。
+def schedule_debounced_refresh(account: Account) -> None:
+    """在请求结束后防抖异步刷新单个账号额度。"""
+    now = time.time()
+    prev = _last_debounced_refresh.get(account.id, 0.0)
+    if now - prev < settings.QUOTA_DEBOUNCE_SECONDS:
+        return
+    _last_debounced_refresh[account.id] = now
 
-    返回结构: {"billing":..., "balance":..., "usage":..., "error":...}
-    """
+    async def _run() -> None:
+        try:
+            if account.mode == "jwt" or (account.provider == "bigmodel" and account.api_key):
+                await fetch_quota(account)
+        except Exception:
+            pass
+
+    try:
+        asyncio.create_task(_run())
+    except RuntimeError:
+        pass
+
+
+async def fetch_quota(account: Account) -> dict:
+    """拉取单个账号的 方案 / 余额 / 用量，写回账号状态并持久化。"""
     headers = _auth_headers(account)
     base = settings.ZCODE_BILLING_BASE
     result: dict = {}
     quota_map: dict = {}
+    proxy_url = http_pool.resolve_proxy(account.proxy_url, store.global_proxy())
+    client = http_pool.get_client(proxy_url)
 
     if account.mode == "jwt" or (account.secret and account.secret.count(".") == 2):
-        async with httpx.AsyncClient(timeout=20) as client:
-            async def _get(path: str):
-                try:
-                    return await client.get(f"{base}{path}", headers=headers)
-                except httpx.HTTPError:
-                    return None
+        async def _get(path: str):
+            try:
+                return await client.get(f"{base}{path}", headers=headers, timeout=20.0)
+            except httpx.HTTPError:
+                return None
 
-            billing_res, balance_res, usage_res = await asyncio.gather(
-                _get("/billing/current"),
-                _get("/billing/balance?app_version=3.14.0&platform=win32-x64"),
-                _get("/usage"),
-            )
+        billing_res, balance_res, usage_res = await asyncio.gather(
+            _get("/billing/current"),
+            _get("/billing/balance?app_version=3.14.0&platform=win32-x64"),
+            _get("/usage"),
+        )
 
         now = time.time()
         account.last_checked_at = now
+        account.refresh_jwt_exp()
 
-        # 鉴权失败 → 标记 invalid 并记录明确原因
         if billing_res is not None and billing_res.status_code in (401, 403):
             body = (billing_res.text or "").lower()
             if "captcha" not in body and "verify" not in body:
                 account.status = Status.INVALID
                 account.last_error = f"Token 失效或无权限 (HTTP {billing_res.status_code})"
                 store.update_account(account)
+                await _emit_alert("account_invalid", f"账号 {account.name} 凭证失效", account.last_error)
                 return {"error": account.last_error}
 
         plans = []
@@ -141,7 +159,6 @@ async def fetch_quota(account: Account) -> dict:
             except (ValueError, KeyError):
                 pass
 
-        # 若 balance 接口未返回余额明细（如 Start Plan 体验方案），从 plan.entitlements 中提取额度
         if not quota_map and account.plan:
             all_p = account.plan.get("all_plans") or [account.plan]
             for p in all_p:
@@ -160,35 +177,32 @@ async def fetch_quota(account: Account) -> dict:
                             quota_map[name]["total"] = (quota_map[name].get("total") or 0) + grant
                             quota_map[name]["remaining"] = (quota_map[name].get("remaining") or 0) + grant
 
-        # 尝试自动领取（若开启自动领取且账号未领套餐或额度已耗尽）
         if not quota_map and store.auto_claim() and account.mode == "jwt":
             try:
                 from .claim import auto_claim_account
                 claim_res = await auto_claim_account(account)
                 if claim_res.get("ok"):
                     logs.info("quota", f"账号 {account.name} 自动领取成功，重新检测额度...")
-                    async with httpx.AsyncClient(timeout=15) as c:
-                        fresh_b = await c.get(f"{base}/billing/current", headers=headers)
-                        if fresh_b.status_code == 200:
-                            f_data = fresh_b.json()
-                            f_plans = (f_data.get("data") or {}).get("plans") or []
-                            if f_plans:
-                                account.plan = dict(f_plans[0])
-                                account.plan["all_plans"] = f_plans
-                                for ent in account.plan.get("entitlements") or []:
-                                    name = ent.get("show_name") or ent.get("meter") or "model"
-                                    grant = ent.get("grant_units")
-                                    if grant is not None:
-                                        quota_map[name] = {
-                                            "total": grant,
-                                            "used": 0,
-                                            "remaining": grant,
-                                            "expires_at": account.plan.get("ends_at"),
-                                        }
+                    fresh_b = await client.get(f"{base}/billing/current", headers=headers, timeout=15.0)
+                    if fresh_b.status_code == 200:
+                        f_data = fresh_b.json()
+                        f_plans = (f_data.get("data") or {}).get("plans") or []
+                        if f_plans:
+                            account.plan = dict(f_plans[0])
+                            account.plan["all_plans"] = f_plans
+                            for ent in account.plan.get("entitlements") or []:
+                                name = ent.get("show_name") or ent.get("meter") or "model"
+                                grant = ent.get("grant_units")
+                                if grant is not None:
+                                    quota_map[name] = {
+                                        "total": grant,
+                                        "used": 0,
+                                        "remaining": grant,
+                                        "expires_at": account.plan.get("ends_at"),
+                                    }
             except Exception as e:
                 logs.err("quota", f"自动领取异常: {e}")
 
-        # 若依然无额度，根据网络与上游响应明确标注原因
         if not quota_map:
             if billing_res is None:
                 account.last_error = "连接超时，无法访问 ZCode 认证服务器"
@@ -209,86 +223,68 @@ async def fetch_quota(account: Account) -> dict:
     elif account.provider == "bigmodel" and account.api_key:
         now = time.time()
         account.last_checked_at = now
-        async with httpx.AsyncClient(timeout=15) as client:
-            bm_headers = {
-                "Authorization": f"Bearer {account.api_key}",
-                "User-Agent": "ZCode/3.11.2",
-            }
-            try:
-                mon_res = await client.get("https://open.bigmodel.cn/api/monitor/usage/quota/limit", headers=bm_headers)
-                if mon_res.status_code == 200:
-                    mon_data = mon_res.json()
-                    result["monitor"] = mon_data
-                    limits = (mon_data.get("data") or {}).get("limits") or []
-                    for l in limits:
-                        typ = l.get("type", "")
-                        name = "提示次数" if typ == "TOKENS_LIMIT" else ("使用时长" if typ == "TIME_LIMIT" else typ)
-                        quota_map[name] = {
-                            "total": l.get("usage"),
-                            "used": l.get("currentValue"),
-                            "remaining": l.get("remaining"),
-                            "expires_at": l.get("nextResetTime"),
-                        }
-                elif mon_res.status_code in (401, 403):
-                    account.status = Status.INVALID
-                    account.last_error = f"智谱开放平台鉴权失败 HTTP {mon_res.status_code} (API Key 无效)"
-            except Exception:
-                pass
+        bm_headers = {
+            "Authorization": f"Bearer {account.api_key}",
+            "User-Agent": settings.USER_AGENT,
+        }
+        try:
+            mon_res = await client.get("https://open.bigmodel.cn/api/monitor/usage/quota/limit", headers=bm_headers, timeout=15.0)
+            if mon_res.status_code == 200:
+                mon_data = mon_res.json()
+                result["monitor"] = mon_data
+                limits = (mon_data.get("data") or {}).get("limits") or []
+                for l in limits:
+                    typ = l.get("type", "")
+                    name = "提示次数" if typ == "TOKENS_LIMIT" else ("使用时长" if typ == "TIME_LIMIT" else typ)
+                    quota_map[name] = {
+                        "total": l.get("usage"),
+                        "used": l.get("currentValue"),
+                        "remaining": l.get("remaining"),
+                        "expires_at": l.get("nextResetTime"),
+                    }
+            elif mon_res.status_code in (401, 403):
+                account.status = Status.INVALID
+                account.last_error = f"智谱开放平台鉴权失败 HTTP {mon_res.status_code} (API Key 无效)"
+        except Exception:
+            pass
 
-            if not quota_map and account.status != Status.INVALID:
-                try:
-                    v_res = await client.get("https://open.bigmodel.cn/api/anthropic/v1/models", headers=bm_headers)
-                    if v_res.status_code == 200:
-                        quota_map["APIKey直连"] = {
-                            "total": None,
-                            "used": None,
-                            "remaining": -1,
-                            "status": "可用",
-                        }
-                        account.status = Status.ACTIVE
-                        account.last_error = None
-                        account.plan = {
-                            "name": "智谱开放平台 API Key",
-                            "description": "平台团队/按需配额，已验证全模型直连畅通",
-                        }
-                    elif v_res.status_code in (401, 403):
-                        account.status = Status.INVALID
-                        account.last_error = f"智谱开放平台鉴权失败 HTTP {v_res.status_code} (Key 无效)"
-                    else:
-                        account.last_error = f"智谱开放平台响应异常 HTTP {v_res.status_code}"
-                except Exception as e:
-                    account.last_error = f"智谱模型接口连接失败: {e}"
+        if not quota_map and account.status != Status.INVALID:
+            try:
+                v_res = await client.get("https://open.bigmodel.cn/api/anthropic/v1/models", headers=bm_headers, timeout=15.0)
+                if v_res.status_code == 200:
+                    quota_map["APIKey直连"] = {"total": None, "used": None, "remaining": -1, "status": "可用"}
+                    account.status = Status.ACTIVE
+                    account.last_error = None
+                    account.plan = {"name": "智谱开放平台 API Key", "description": "平台团队/按需配额，已验证全模型直连畅通"}
+                elif v_res.status_code in (401, 403):
+                    account.status = Status.INVALID
+                    account.last_error = f"智谱开放平台鉴权失败 HTTP {v_res.status_code} (Key 无效)"
+                else:
+                    account.last_error = f"智谱开放平台响应异常 HTTP {v_res.status_code}"
+            except Exception as e:
+                account.last_error = f"智谱模型接口连接失败: {e}"
 
     elif account.provider == "zai" and account.mode == "apiKey" and account.api_key:
         now = time.time()
         account.last_checked_at = now
-        async with httpx.AsyncClient(timeout=15) as client:
-            zai_headers = {
-                "Authorization": f"Bearer {account.api_key}",
-                "User-Agent": "ZCode/3.14.0",
-            }
-            try:
-                v_res = await client.get("https://api.z.ai/api/anthropic/v1/models", headers=zai_headers)
-                if v_res.status_code == 200:
-                    quota_map["APIKey直连"] = {
-                        "total": None,
-                        "used": None,
-                        "remaining": -1,
-                        "status": "可用",
-                    }
-                    account.status = Status.ACTIVE
-                    account.last_error = None
-                    account.plan = {
-                        "name": "Z.AI 开发者 / 团队 API Key",
-                        "description": "直连调用畅通，支持 GLM-4.5 / Claude 协议",
-                    }
-                elif v_res.status_code in (401, 403):
-                    account.status = Status.INVALID
-                    account.last_error = f"Z.AI 鉴权失败 HTTP {v_res.status_code} (Key 无效)"
-                else:
-                    account.last_error = f"Z.AI 模型接口异常 HTTP {v_res.status_code}"
-            except Exception as e:
-                account.last_error = f"Z.AI 接口连接失败: {e}"
+        zai_headers = {
+            "Authorization": f"Bearer {account.api_key}",
+            "User-Agent": settings.USER_AGENT,
+        }
+        try:
+            v_res = await client.get("https://api.z.ai/api/anthropic/v1/models", headers=zai_headers, timeout=15.0)
+            if v_res.status_code == 200:
+                quota_map["APIKey直连"] = {"total": None, "used": None, "remaining": -1, "status": "可用"}
+                account.status = Status.ACTIVE
+                account.last_error = None
+                account.plan = {"name": "Z.AI 开发者 / 团队 API Key", "description": "直连调用畅通"}
+            elif v_res.status_code in (401, 403):
+                account.status = Status.INVALID
+                account.last_error = f"Z.AI 鉴权失败 HTTP {v_res.status_code} (Key 无效)"
+            else:
+                account.last_error = f"Z.AI 模型接口异常 HTTP {v_res.status_code}"
+        except Exception as e:
+            account.last_error = f"Z.AI 接口连接失败: {e}"
     elif account.mode == "apiKey":
         account.last_error = "API Key 模式（不支持官方用量接口，可直接调用）"
 
@@ -296,9 +292,7 @@ async def fetch_quota(account: Account) -> dict:
         account.quota = quota_map
         result["quota"] = quota_map
         result["status"] = account.status
-        remainings = [
-            q.get("remaining") for q in quota_map.values() if q.get("remaining") is not None
-        ]
+        remainings = [q.get("remaining") for q in quota_map.values() if q.get("remaining") is not None]
         has_positive = any(r > 0 or r == -1 for r in remainings)
         if remainings and not has_positive:
             account.status = Status.EXHAUSTED
@@ -307,11 +301,54 @@ async def fetch_quota(account: Account) -> dict:
             account.status = Status.ACTIVE
             account.last_error = None
             account.cooling_until = None
+            account.consecutive_errors = 0
         else:
             account.last_error = None
 
     store.update_account(account)
+    await _check_account_alerts(account)
     return result or {"error": account.last_error or "无法获取额度数据"}
+
+
+async def _emit_alert(event: str, title: str, message: str) -> None:
+    try:
+        from .notifier import notifier
+        await notifier.emit(event, title, message)
+    except Exception:
+        pass
+
+
+async def _check_account_alerts(account: Account) -> None:
+    """检查 JWT 临期与全池低额度告警。"""
+    try:
+        cfg = store.webhook_config()
+        if not cfg.get("enabled"):
+            return
+        warn_days = int(cfg.get("jwt_warn_days") or 3)
+        if account.jwt_expires_at:
+            days_left = (account.jwt_expires_at - time.time()) / 86400.0
+            if 0 < days_left <= warn_days:
+                await _emit_alert(
+                    "jwt_expiring",
+                    f"账号 {account.name} JWT 即将过期",
+                    f"剩余有效期约 {days_left:.1f} 天，请及时重新授权登录。",
+                )
+        threshold = int(cfg.get("low_quota_threshold") or 0)
+        if threshold > 0:
+            total_rem = sum(
+                store._remaining_tokens(a)
+                for a in store.list_accounts()
+                if a.is_selectable() and a.mode == "jwt"
+            )
+            has_jwt = any(a.mode == "jwt" and a.enabled for a in store.list_accounts())
+            if has_jwt and total_rem < threshold:
+                await _emit_alert(
+                    "quota_low",
+                    "账号池总剩余额度低于告警阈值",
+                    f"当前 JWT 账号池总剩余额度: {total_rem:,}（阈值: {threshold:,}）。",
+                )
+    except Exception:
+        pass
 
 
 async def refresh_accounts(accounts: list[Account]) -> dict:
@@ -338,7 +375,6 @@ class QuotaMonitor:
         self._stop = asyncio.Event()
 
     async def _loop(self) -> None:
-        # 启动后先等几秒，避免与服务启动争抢
         try:
             await asyncio.wait_for(self._stop.wait(), timeout=5)
             return
@@ -346,7 +382,7 @@ class QuotaMonitor:
             pass
 
         while not self._stop.is_set():
-            interval = store.quota_refresh_interval()  # 实时读取设置，改后即生效
+            interval = store.quota_refresh_interval()
             if interval > 0:
                 try:
                     accounts = [
@@ -356,9 +392,8 @@ class QuotaMonitor:
                     ]
                     if accounts:
                         await refresh_accounts(accounts)
-                except Exception as err:  # noqa: BLE001 - 后台任务需吞掉异常继续运行
+                except Exception as err:  # noqa: BLE001
                     logs.err("quota", f"后台刷新出错: {err}")
-            # interval<=0 视为关闭：仍周期性回看设置，便于随时启用
             wait = interval if interval > 0 else 30
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=wait)

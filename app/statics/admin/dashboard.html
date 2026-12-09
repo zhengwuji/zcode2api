@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zcode2api · 监控与日志</title>
+  <link href="/static/css/app.css?v={{APP_VERSION}}" rel="stylesheet">
+  <style>
+    .dash-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px}
+    @media(max-width:860px){.dash-grid{grid-template-columns:1fr}}
+    .panel-card{background:#fff;border-radius:14px;padding:18px;border:1px solid rgba(0,0,0,.04)}
+    .bar-row{display:grid;grid-template-columns:120px 1fr 90px;align-items:center;gap:10px;font-size:12px;margin-bottom:8px}
+    .bar-track{height:8px;border-radius:999px;background:#f1f5f9;overflow:hidden}
+    .bar-fill{height:100%;border-radius:999px;background:#111;transition:width .3s}
+    .live-log-term{background:#0f172a;color:#e2e8f0;border-radius:10px;padding:12px 14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.65;max-height:260px;overflow-y:auto}
+    .log-line{display:flex;gap:10px;flex-wrap:wrap;border-bottom:1px solid rgba(255,255,255,.06);padding:3px 0}
+    .log-ok{color:#4ade80}
+    .log-err{color:#f87171}
+    .log-dim{color:#94a3b8}
+    .spark-wrap{display:flex;align-items:flex-end;gap:4px;height:84px;padding-top:8px}
+    .spark-col{flex:1;min-width:8px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;gap:2px}
+    .spark-bar{width:100%;border-radius:4px 4px 0 0;background:#111;min-height:3px;transition:height .25s}
+    .spark-bar.has-err{background:linear-gradient(180deg,#ef4444 0%,#111 45%)}
+    .spark-lbl{font-size:9px;color:#999}
+  </style>
+</head>
+<body>
+<div id="admin-header" data-active="/admin/dashboard"></div>
+
+<main class="admin-main">
+  <div class="page-hd">
+    <div>
+      <div class="page-title">监控与实时日志</div>
+      <div class="page-sub">全链路请求可观测性 · Token 吞吐 · TTFT 延迟 · 常驻验证码 Worker 状态</div>
+    </div>
+    <div class="page-actions">
+      <select class="input" id="hours-select" style="width:120px;height:34px" onchange="loadDashboard()">
+        <option value="24">近 24 小时</option>
+        <option value="72">近 3 天</option>
+        <option value="168">近 7 天</option>
+      </select>
+      <a href="/healthz" target="_blank" class="page-action-btn">/healthz</a>
+      <a href="/metrics" target="_blank" class="page-action-btn">/metrics</a>
+      <button onclick="loadDashboard()" class="page-action-btn">刷新</button>
+      <button onclick="clearLogs()" class="page-action-btn" style="color:#dc2626">清空日志</button>
+    </div>
+  </div>
+
+  <!-- 核心指标卡片 -->
+  <div class="stat-grid">
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">累计请求数</span></div><div class="stat-num" id="m-total">0</div></div>
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">请求成功率</span></div><div class="stat-num" id="m-rate" style="color:#16a34a">100%</div></div>
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">消耗总 Tokens</span></div><div class="stat-num" id="m-tokens">0</div></div>
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">平均 TTFT (首字)</span></div><div class="stat-num" id="m-ttft">0 ms</div></div>
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">平均吐字速率</span></div><div class="stat-num" id="m-tps">0 tok/s</div></div>
+    <div class="stat-cell"><div class="stat-top"><span class="stat-label">自动容灾切号</span></div><div class="stat-num" id="m-switches">0</div></div>
+  </div>
+
+  <!-- 运行健康与验证码 Worker 状态 -->
+  <div class="panel-card" style="margin-bottom:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+      <div class="section-title"><span class="live-dot">运行态健康面板</span></div>
+      <div id="health-badges" style="display:flex;gap:8px;flex-wrap:wrap;font-size:12px"></div>
+    </div>
+  </div>
+
+  <!-- 实时日志流 (SSE) -->
+  <div class="panel-card" style="margin-bottom:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div class="section-title"><span class="live-dot">实时请求流 (SSE Live Stream)</span></div>
+      <span id="sse-state" class="badge badge-active">连接中…</span>
+    </div>
+    <div class="live-log-term" id="live-term">
+      <div class="log-dim">等待网关请求流入…</div>
+    </div>
+  </div>
+
+  <!-- 模型分布 + 账号分布 -->
+  <div class="dash-grid">
+    <div class="panel-card">
+      <div class="section-title" style="margin-bottom:12px">模型请求分布</div>
+      <div id="chart-models"></div>
+    </div>
+    <div class="panel-card">
+      <div class="section-title" style="margin-bottom:12px">账号调用分布</div>
+      <div id="chart-accounts"></div>
+    </div>
+  </div>
+
+  <!-- 小时趋势 -->
+  <div class="panel-card" style="margin-bottom:16px">
+    <div class="section-title" style="margin-bottom:8px">分时段请求趋势</div>
+    <div id="chart-hourly" class="spark-wrap"></div>
+  </div>
+
+  <!-- 历史审计明细 -->
+  <div class="section-head">
+    <div class="section-title">最近调用审计明细</div>
+    <select class="input" id="log-filter" style="width:120px;height:30px;font-size:12px" onchange="loadLogs()">
+      <option value="">全部状态</option>
+      <option value="ok">仅成功</option>
+      <option value="error">仅错误</option>
+    </select>
+  </div>
+  <div class="table-card">
+    <table>
+      <thead>
+        <tr>
+          <th>时间</th>
+          <th>请求 ID</th>
+          <th>协议</th>
+          <th>模型 (映射)</th>
+          <th>命中账号</th>
+          <th>API Key</th>
+          <th class="table-center">状态</th>
+          <th class="table-center">Tokens (入/出)</th>
+          <th class="table-center">TTFT / 耗时</th>
+          <th class="table-center">速率</th>
+          <th>备注/错误</th>
+        </tr>
+      </thead>
+      <tbody id="logs-tbody"></tbody>
+    </table>
+  </div>
+</main>
+
+<script src="/static/js/auth.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/toast.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/header.js?v={{APP_VERSION}}"></script>
+<script>
+let sse=null;
+const liveLines=[];
+
+(async()=>{
+  await renderAdminHeader();
+  const key=await adminKey.get();
+  if(!key||!await verifyKey(ADMIN_API+'/verify',key).catch(()=>false))return location.href='/admin/login';
+  await loadDashboard();
+  connectSSE(key);
+})();
+
+function fmtNum(n){
+  n=Number(n)||0;
+  if(n>=1e8)return (n/1e8).toFixed(2)+'亿';
+  if(n>=1e6)return (n/1e6).toFixed(2)+'M';
+  if(n>=1e3)return (n/1e3).toFixed(1)+'K';
+  return String(n);
+}
+
+function fmtTs(ts){
+  if(!ts)return '—';
+  const d=new Date(ts*1000);
+  return d.toLocaleTimeString('zh-CN',{hour12:false});
+}
+
+async function loadDashboard(){
+  try{
+    const hours=document.getElementById('hours-select').value;
+    const d=await api('GET',`/dashboard?hours=${hours}`);
+    const s=d.summary||{};
+    document.getElementById('m-total').textContent=fmtNum(s.total_requests);
+    document.getElementById('m-rate').textContent=(s.success_rate??100)+'%';
+    document.getElementById('m-tokens').textContent=fmtNum(s.total_tokens);
+    document.getElementById('m-ttft').textContent=Math.round(s.avg_ttft_ms||0)+' ms';
+    document.getElementById('m-tps').textContent=(s.avg_tps||0)+' tok/s';
+    document.getElementById('m-switches').textContent=String(s.total_switches||0);
+
+    const h=d.health||{};
+    const cap=h.captcha||{};
+    document.getElementById('health-badges').innerHTML=`
+      <span class="badge badge-active">策略: ${esc(h.lb_strategy||'round_robin')}</span>
+      <span class="badge badge-jwt">可用账号: ${h.accounts?.selectable??0} / ${h.accounts?.total??0}</span>
+      <span class="badge ${cap.worker_alive?'badge-active':'badge-cooling'}">验证码 Worker: ${cap.worker_alive?'常驻运行中':'待机'} (${cap.last_solve_ms||0}ms)</span>
+      <span class="badge badge-apiKey">在途并发: ${h.active_requests||0}</span>
+      <span class="badge badge-apiKey">运行时长: ${Math.floor((h.uptime_seconds||0)/60)} 分钟</span>
+    `;
+
+    renderBars('chart-models', d.by_model||[], 'model', 'requests', 'tokens');
+    renderBars('chart-accounts', d.by_account||[], 'account', 'requests', 'tokens');
+    renderHourly(d.hourly||[]);
+    renderLogsTable(d.recent||[]);
+  }catch(e){showToast('加载监控失败: '+e.message,'error');}
+}
+
+async function loadLogs(){
+  const status=document.getElementById('log-filter').value;
+  try{
+    const d=await api('GET',`/logs?limit=100&status=${encodeURIComponent(status)}`);
+    renderLogsTable(d.logs||[]);
+  }catch(e){showToast('加载日志失败: '+e.message,'error');}
+}
+
+function renderBars(elId, rows, labelKey, countKey, tokKey){
+  const el=document.getElementById(elId);
+  if(!rows.length){el.innerHTML='<div class="empty-state" style="padding:20px">暂无调用数据</div>';return;}
+  const maxVal=Math.max(...rows.map(r=>r[countKey]||0),1);
+  el.innerHTML=rows.map(r=>{
+    const pct=Math.max(4,Math.round((r[countKey]||0)*100/maxVal));
+    return `<div class="bar-row">
+      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r[labelKey])}">${esc(r[labelKey])}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      <span style="text-align:right;color:#555;font-variant-numeric:tabular-nums">${r[countKey]}次 · ${fmtNum(r[tokKey])}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderHourly(rows){
+  const el=document.getElementById('chart-hourly');
+  if(!rows.length){el.innerHTML='<div style="font-size:12px;color:#999;margin:auto">暂无分时段数据</div>';return;}
+  const maxR=Math.max(...rows.map(r=>r.requests||0),1);
+  el.innerHTML=rows.map(r=>{
+    const h=Math.max(5,Math.round((r.requests||0)*64/maxR));
+    const dt=new Date(r.bucket_ts*1000);
+    const lbl=String(dt.getHours()).padStart(2,'0')+':00';
+    return `<div class="spark-col" title="${lbl} · ${r.requests}次 (错误 ${r.errors||0}) · ${fmtNum(r.tokens)} tokens">
+      <div class="spark-bar${r.errors?' has-err':''}" style="height:${h}px"></div>
+      <span class="spark-lbl">${lbl}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderLogsTable(rows){
+  const tb=document.getElementById('logs-tbody');
+  if(!rows.length){tb.innerHTML='<tr><td colspan="11" class="empty-state">暂无历史调用记录</td></tr>';return;}
+  tb.innerHTML=rows.map(r=>{
+    const ok=r.status_code<400;
+    const mStr=r.mapped_model && r.mapped_model!==r.model ? `${r.model} → ${r.mapped_model}` : r.model;
+    return `<tr>
+      <td style="font-size:12px;color:#666;white-space:nowrap">${fmtTs(r.ts)}</td>
+      <td class="tok">${esc(r.req_id)}</td>
+      <td><span class="badge badge-jwt">${esc(r.protocol)}</span></td>
+      <td style="font-size:12px;font-weight:600">${esc(mStr)}</td>
+      <td style="font-size:12px">${esc(r.account_name||'—')}</td>
+      <td style="font-size:12px;color:#666">${esc(r.api_key_name||'Master')}</td>
+      <td class="table-center"><span class="badge ${ok?'badge-active':'badge-invalid'}">${r.status_code}</span></td>
+      <td class="table-center" style="font-size:12px;font-variant-numeric:tabular-nums">${r.input_tokens||0} / ${r.output_tokens||0}</td>
+      <td class="table-center" style="font-size:12px;color:#555">${r.ttft_ms||0}ms / ${r.duration_ms||0}ms</td>
+      <td class="table-center" style="font-size:12px;font-weight:600;color:#15803d">${r.tps?r.tps+' tok/s':'—'}</td>
+      <td style="font-size:11.5px;color:${ok?'#666':'#dc2626'};max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.error||'')}">${r.switched_count?`[切号×${r.switched_count}] `:''}${esc(r.error||'—')}</td>
+    </tr>`;
+  }).join('');
+}
+
+function formatLiveLine(r){
+  const ok=r.status_code<400;
+  const cls=ok?'log-ok':'log-err';
+  const mStr=r.mapped_model && r.mapped_model!==r.model ? `${r.model}->${r.mapped_model}` : r.model;
+  return `<div class="log-line">
+    <span class="log-dim">[${fmtTs(r.ts)}]</span>
+    <span class="${cls}">${r.status_code}</span>
+    <span>[${esc(r.protocol)}]</span>
+    <span>${esc(mStr)}</span>
+    <span class="log-dim">acc=${esc(r.account_name||'-')}</span>
+    <span class="log-dim">key=${esc(r.api_key_name||'Master')}</span>
+    <span>tok=${r.input_tokens||0}+${r.output_tokens||0}</span>
+    <span class="log-dim">ttft=${r.ttft_ms||0}ms ${r.tps?r.tps+'t/s':''}</span>
+    ${r.error?`<span class="log-err">${esc(r.error)}</span>`:''}
+  </div>`;
+}
+
+function pushLive(item){
+  liveLines.unshift(item);
+  if(liveLines.length>60)liveLines.pop();
+  document.getElementById('live-term').innerHTML=liveLines.map(formatLiveLine).join('');
+}
+
+function connectSSE(key){
+  if(sse)sse.close();
+  const badge=document.getElementById('sse-state');
+  sse=new EventSource(`${ADMIN_API}/logs/stream?app_key=${encodeURIComponent(key)}`);
+  sse.onopen=()=>{badge.textContent='实时已连接';badge.className='badge badge-active';};
+  sse.onerror=()=>{badge.textContent='重连中…';badge.className='badge badge-cooling';};
+  sse.addEventListener('snapshot',(ev)=>{
+    try{
+      const arr=JSON.parse(ev.data)||[];
+      if(arr.length){
+        liveLines.length=0;
+        arr.forEach(x=>liveLines.push(x));
+        document.getElementById('live-term').innerHTML=liveLines.map(formatLiveLine).join('');
+      }
+    }catch{}
+  });
+  sse.addEventListener('log',(ev)=>{
+    try{
+      const item=JSON.parse(ev.data);
+      pushLive(item);
+      loadDashboard();
+    }catch{}
+  });
+}
+
+async function clearLogs(){
+  if(!confirm('确定清空全部历史调用日志？'))return;
+  try{
+    await api('DELETE','/logs');
+    liveLines.length=0;
+    document.getElementById('live-term').innerHTML='<div class="log-dim">日志已清空，等待新请求…</div>';
+    showToast('已清空日志','success');
+    loadDashboard();
+  }catch(e){showToast('清空失败: '+e.message,'error');}
+}
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+</script>
+</body>
+</html>

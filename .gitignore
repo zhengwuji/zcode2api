@@ -9,11 +9,18 @@ venv/
 # 运行时数据（账号 SQLite 等）
 data/
 data_test/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
 
 .env
+*.env
+!.env.example
 *.pid
 *.port
 logs/
 js-code/
 scratch/
 proxy/config_backend.yaml
+.pytest_cache/

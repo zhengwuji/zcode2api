@@ -7,6 +7,9 @@ async function renderAdminHeader(){
   const active=mount.dataset.active||location.pathname;
   const nav=[
     ['/admin/accounts','账号池'],
+    ['/admin/dashboard','监控与日志'],
+    ['/admin/playground','Playground'],
+    ['/admin/keys','密钥与路由'],
     ['/admin/settings','设置'],
   ].map(([href,label])=>
     `<a href="${href}" class="admin-nav-link${href===active?' active':''}">${label}</a>`

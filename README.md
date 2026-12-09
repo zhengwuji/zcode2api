@@ -242,6 +242,30 @@ docker run -d --name zcode2api \
 
 ## 📢 更新日志 (Changelog)
 
+### [v2.4.0] - 2026-12-09
+
+#### 🚀 核心新特性
+* **🔌 全协议与工具调用完整支持**：
+  * `/v1/chat/completions` 全面补齐 `tools` / `tool_choice` / `tool_calls` / `role: "tool"` / `role: "developer"` / `stop` / `thinking` (`reasoning_content`) 双向透传、远程图片 URL 转 Base64 以及 `stream_options.include_usage`。
+  * 新增 **OpenAI Responses API (`/v1/responses`)** 兼容端点（流式与非流式），适配新版 OpenAI SDK / Codex CLI。
+  * `/v1/models` 同时兼容 OpenAI 与 Anthropic 字段规范，并自动暴露自定义模型别名。
+* **🔑 多租户子 API Key & 模型路由中心 (`/admin/keys`)**：
+  * 支持签发独立子 Key，按 Key 配置模型白名单、账号分组隔离、RPM 限速、Token 配额上限与用量统计。
+  * 支持可视化配置自定义模型别名（如 `claude-3-7-sonnet-20250219` / `gpt-4o` → `GLM-5.3`）与全池耗尽自动降级链。
+* **📊 实时监控看板 & 在线 Playground (`/admin/dashboard` · `/admin/playground`)**：
+  * 新增 `/admin/dashboard`：实时指标卡片、SSE 终端日志流、模型/账号/分时段图表、历史审计明细、`/healthz` 与 Prometheus `/metrics`。
+  * 新增 `/admin/playground`：在线三协议多模态测试台（支持截图识图、流式思考链折叠与 TTFT/命中账号实时展示）。
+* **⚖️ 5 种负载均衡策略 & 防风控隔离 & 多渠道告警**：
+  * 支持 `round_robin`、`weighted_quota`、`least_inflight`、`sticky`（会话粘性）、`expire_first`（临期优先）五种策略与 `Retry-After` 指数退避冷却。
+  * 每个账号独立持久化 `device_mid` 设备指纹、支持单账号独立 HTTP/SOCKS5 代理、账号分组与 JWT 过期倒计时预警。
+  * 新增多渠道 Webhook 告警通知（飞书 / 钉钉 / 企业微信 / Telegram / Bark / 通用 JSON），支持防抖与一键测试。
+
+#### 🛠️ 性能升级与缺陷修复
+* **连接池与常驻验证码 Worker**：统一复用共享异步 HTTP 连接池（支持 HTTP/2 与代理隔离）；新增常驻 Node 验证码 Worker (`captcha_node/worker.js`) 与后台预热器；SQLite 线程局部连接复用、启动零阻塞异步身份补全与本地凭据 `mtime` 缓存。
+* **关键 Bug 修复**：修复 `app/claim.py` 调用不存在的 `captcha_manager.solve()` 崩溃、补齐 `requirements.txt` 缺失的 `cryptography`/`PyYAML`、`.dockerignore` 排除 91MB Windows 二进制以瘦身 Linux 镜像、修复 `proxy/guardian.py` 的 `UnboundLocalError`/429 死代码/连接泄漏并默认开启本地绑定与鉴权、修复中文账号名写入响应头引发的 `latin-1` 编码异常、移除失效外链字体并补齐 `/favicon.ico`。
+
+---
+
 ### [v2.3.0] - 2026-09-26
 
 #### 🚀 新增特性 & 核心升级
@@ -291,7 +315,7 @@ docker run -d --name zcode2api \
 * **🟢 实时 Token 吐字监控与速率透明化**：
   * **流式生成动态追踪**：SSE 流式调用时动态在控制台同一行实时刷新生成的 Token 数量与实时吐字速率（如 `🟢 输出中: 128 tokens (65.2 tok/s)`）。
   * **请求完成精准统计**：调用结束时精准输出调用总 Token 数、耗时与平均速度（如 `✔ 200 OK 流式完成 (共 127 tokens · 耗时 2.52s · 50.4 tok/s)`），并兼容 OpenAI 与 Anthropic 官方 `usage` 自动校准。
-  * **请求账号直观可视**：每笔请求前置清晰打印当前处理该请求的具体账号（如 `账号: 17684811785 (Z.AI)`），不再盲目黑屏。
+  * **请求账号直观可视**：每笔请求前置清晰打印当前处理该请求的具体账号（如 `账号: 138****0000 (Z.AI)`），不再盲目黑屏。
 * **⚡ 纯静默自愈进程管理**：
   * 彻底移除所有可能误伤 PID 0 的逻辑，绝无 `taskkill /f /pid 0` 刷屏与 cmd 命令回显杂音。
   * Watchdog 智能识别流式输出状态，长文本生成中绝不误判假死重启。

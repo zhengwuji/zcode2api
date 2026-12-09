@@ -1,6 +1,6 @@
 """上游请求构建。
 
-负责根据账号凭证选择端点、组装请求头。实际发送与流式透传在 routes/gateway.py。
+负责根据账号凭证选择端点、组装请求头（每账号独立持久化 Device-Mid，避免共享指纹风控）。
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ _DROP_HEADERS = {
     "http-referer",
     "accept-encoding",
     "connection",
+    "x-session-id",
+    "x-provider",
 }
 
 
@@ -51,19 +53,17 @@ def build_request(
     else:
         raise RuntimeError(f"未知提供商: {provider}")
 
-    from .claim import get_device_mid
-
     headers = {
         "content-type": "application/json",
         **auth,
         "anthropic-version": "2023-06-01",
-        "User-Agent": "ZCode/3.11.2",
-        "X-ZCode-App-Version": "3.11.2",
+        "User-Agent": settings.USER_AGENT,
+        "X-ZCode-App-Version": "3.14.0",
         "X-ZCode-Agent": "glm",
         "HTTP-Referer": "https://zcode.z.ai",
         "X-Title": "Z Code@electron",
         "X-Platform": "win32-x64",
-        "X-Device-Mid": get_device_mid(),
+        "X-Device-Mid": account.ensure_device_mid(),
     }
     if verify_param:
         headers["X-Aliyun-Captcha-Verify-Param"] = verify_param

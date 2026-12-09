@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zcode2api · Playground</title>
+  <link href="/static/css/app.css?v={{APP_VERSION}}" rel="stylesheet">
+  <style>
+    .pg-shell{display:grid;grid-template-columns:280px 1fr;gap:16px;align-items:start}
+    @media(max-width:860px){.pg-shell{grid-template-columns:1fr}}
+    .pg-card{background:#fff;border-radius:14px;padding:18px;border:1px solid rgba(0,0,0,.04)}
+    .pg-chat{display:flex;flex-direction:column;gap:12px;min-height:420px;max-height:60vh;overflow-y:auto;padding:4px 2px}
+    .pg-msg{padding:12px 14px;border-radius:12px;font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+    .pg-msg-user{background:#111;color:#fff;align-self:flex-end;max-width:82%}
+    .pg-msg-bot{background:#f8fafc;border:1px solid #e2e8f0;color:#0f172a;align-self:flex-start;max-width:92%}
+    .pg-think{background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px;color:#92400e}
+    .pg-meta{font-size:11px;color:#64748b;margin-top:8px;display:flex;gap:10px;flex-wrap:wrap;font-family:ui-monospace,monospace}
+    .pg-img-thumb{max-height:70px;border-radius:6px;border:1px solid #e2e8f0}
+  </style>
+</head>
+<body>
+<div id="admin-header" data-active="/admin/playground"></div>
+
+<main class="admin-main">
+  <div class="page-hd">
+    <div>
+      <div class="page-title">在线 Playground 调试台</div>
+      <div class="page-sub">无需配置第三方客户端，直接验证 OpenAI / Anthropic / Responses 三大协议、多模态识图与流式吐字速率</div>
+    </div>
+    <div class="page-actions">
+      <button class="page-action-btn" onclick="clearChat()">清空会话</button>
+    </div>
+  </div>
+
+  <div class="pg-shell">
+    <!-- 左侧参数栏 -->
+    <div class="pg-card" style="display:grid;gap:14px">
+      <div class="settings-row" style="margin:0">
+        <label>协议端点</label>
+        <select class="input" id="pg-protocol">
+          <option value="openai">OpenAI (/v1/chat/completions)</option>
+          <option value="anthropic">Anthropic (/v1/messages)</option>
+          <option value="responses">Responses (/v1/responses)</option>
+        </select>
+      </div>
+      <div class="settings-row" style="margin:0">
+        <label>请求模型</label>
+        <select class="input" id="pg-model">
+          <option value="GLM-5.3">GLM-5.3</option>
+          <option value="GLM-5.3-Flash">GLM-5.3-Flash</option>
+          <option value="GLM-5.2">GLM-5.2</option>
+          <option value="GLM-5-Turbo">GLM-5-Turbo</option>
+        </select>
+      </div>
+      <div class="settings-row" style="margin:0">
+        <label>System Prompt</label>
+        <textarea class="input" id="pg-system" rows="3" placeholder="可选系统提示词…"></textarea>
+      </div>
+      <div class="settings-row" style="margin:0">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="pg-stream" checked> 启用流式输出 (SSE)
+        </label>
+      </div>
+      <div class="settings-row" style="margin:0">
+        <label>温度 (Temperature): <span id="pg-temp-val">0.7</span></label>
+        <input type="range" id="pg-temp" min="0" max="1.5" step="0.1" value="0.7" oninput="document.getElementById('pg-temp-val').textContent=this.value">
+      </div>
+      <div style="font-size:11.5px;color:#64748b;background:#f8fafc;border-radius:8px;padding:10px;line-height:1.6">
+        自动使用当前主网关 Key 调用本机接口，并实时展示响应头 <code>X-ZCode-Account</code>、<code>TTFT</code> 与吐字速率。
+      </div>
+    </div>
+
+    <!-- 右侧对话区 -->
+    <div class="pg-card" style="display:flex;flex-direction:column;gap:12px">
+      <div class="pg-chat" id="pg-chat">
+        <div class="empty-state">发送一条消息（或上传/粘贴截图）开始测试网关连通性与流式性能</div>
+      </div>
+
+      <div id="pg-img-preview" style="display:none;align-items:center;gap:10px;padding:6px 10px;background:#f8fafc;border-radius:8px">
+        <img id="pg-img-el" class="pg-img-thumb" src="" alt="preview">
+        <span style="font-size:12px;color:#555;flex:1">已附加图片（支持多模态视觉模型）</span>
+        <button class="btn btn-ghost" style="height:26px;font-size:11px" onclick="clearImage()">移除</button>
+      </div>
+
+      <div style="display:flex;gap:8px;align-items:flex-end">
+        <input type="file" id="pg-file" accept="image/*" style="display:none" onchange="onSelectImage(event)">
+        <button class="btn btn-ghost" onclick="document.getElementById('pg-file').click()" title="上传图片识图">图片</button>
+        <textarea class="input" id="pg-input" rows="2" placeholder="输入测试内容（Ctrl+Enter 发送，支持直接 Ctrl+V 粘贴截图）" style="flex:1"></textarea>
+        <button class="btn btn-primary" id="pg-send-btn" onclick="sendPrompt()" style="height:44px;padding:0 20px">发送</button>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script src="/static/js/auth.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/toast.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/header.js?v={{APP_VERSION}}"></script>
+<script>
+let gwKey='', historyMsgs=[], pendingImageDataUrl='';
+
+(async()=>{
+  await renderAdminHeader();
+  const key=await adminKey.get();
+  if(!key||!await verifyKey(ADMIN_API+'/verify',key).catch(()=>false))return location.href='/admin/login';
+  try{
+    const s=await api('GET','/settings');
+    gwKey=s.gateway_key||'';
+    const r=await fetch('/v1/models',{headers:gwKey?{Authorization:`Bearer ${gwKey}`}:{}});
+    if(r.ok){
+      const md=await r.json();
+      const sel=document.getElementById('pg-model');
+      if(md.data&&md.data.length){
+        sel.innerHTML=md.data.map(m=>`<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+      }
+    }
+  }catch{}
+})();
+
+document.getElementById('pg-input').addEventListener('keydown',(e)=>{
+  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();sendPrompt();}
+});
+document.getElementById('pg-input').addEventListener('paste',(e)=>{
+  const items=(e.clipboardData||{}).items||[];
+  for(const it of items){
+    if(it.type&&it.type.startsWith('image/')){
+      const f=it.getAsFile();
+      if(f)readImageFile(f);
+    }
+  }
+});
+
+function onSelectImage(ev){
+  const f=ev.target.files?.[0];
+  if(f)readImageFile(f);
+  ev.target.value='';
+}
+function readImageFile(file){
+  const reader=new FileReader();
+  reader.onload=()=>{
+    pendingImageDataUrl=reader.result;
+    document.getElementById('pg-img-el').src=pendingImageDataUrl;
+    document.getElementById('pg-img-preview').style.display='flex';
+  };
+  reader.readAsDataURL(file);
+}
+function clearImage(){
+  pendingImageDataUrl='';
+  document.getElementById('pg-img-preview').style.display='none';
+}
+function clearChat(){
+  historyMsgs=[];
+  document.getElementById('pg-chat').innerHTML='<div class="empty-state">会话已清空</div>';
+}
+
+function appendBubble(role, text, imgUrl){
+  const box=document.getElementById('pg-chat');
+  if(box.querySelector('.empty-state'))box.innerHTML='';
+  const div=document.createElement('div');
+  div.className='pg-msg '+(role==='user'?'pg-msg-user':'pg-msg-bot');
+  if(imgUrl){
+    const img=document.createElement('img');
+    img.src=imgUrl;img.className='pg-img-thumb';img.style.display='block';img.style.marginBottom='6px';
+    div.appendChild(img);
+  }
+  const contentEl=document.createElement('div');
+  contentEl.className='pg-text';
+  contentEl.textContent=text;
+  div.appendChild(contentEl);
+  box.appendChild(div);
+  box.scrollTop=box.scrollHeight;
+  return div;
+}
+
+async function sendPrompt(){
+  const inputEl=document.getElementById('pg-input');
+  const text=inputEl.value.trim();
+  if(!text&&!pendingImageDataUrl)return;
+  const proto=document.getElementById('pg-protocol').value;
+  const model=document.getElementById('pg-model').value;
+  const sysPrompt=document.getElementById('pg-system').value.trim();
+  const isStream=document.getElementById('pg-stream').checked;
+  const temp=parseFloat(document.getElementById('pg-temp').value)||0.7;
+
+  const imgSnapshot=pendingImageDataUrl;
+  inputEl.value='';
+  clearImage();
+
+  appendBubble('user', text||'[图片]', imgSnapshot);
+  const botBubble=appendBubble('assistant', '思考中…', '');
+  const textNode=botBubble.querySelector('.pg-text');
+  const sendBtn=document.getElementById('pg-send-btn');
+  sendBtn.disabled=true;
+
+  const userContent=imgSnapshot
+    ? [{type:'text',text:text||'请描述这张图片'},{type:'image_url',image_url:{url:imgSnapshot}}]
+    : text;
+  historyMsgs.push({role:'user',content:userContent});
+
+  const t0=performance.now();
+  let ttft=0, accName='', mappedModel='', thinkText='', outText='';
+
+  try{
+    let url='/v1/chat/completions';
+    let body={};
+    const headers={'Content-Type':'application/json',...(gwKey?{Authorization:`Bearer ${gwKey}`}:{})};
+
+    if(proto==='openai'){
+      url='/v1/chat/completions';
+      const msgs=sysPrompt?[{role:'system',content:sysPrompt},...historyMsgs]:[...historyMsgs];
+      body={model,messages:msgs,stream:isStream,temperature:temp,stream_options:{include_usage:true}};
+    }else if(proto==='anthropic'){
+      url='/v1/messages';
+      headers['anthropic-version']='2023-06-01';
+      body={model,max_tokens:2048,stream:isStream,temperature:temp,messages:historyMsgs.map(m=>({
+        role:m.role,
+        content:typeof m.content==='string'?m.content:m.content.map(p=>p.type==='image_url'?{
+          type:'image',source:{type:'base64',media_type:p.image_url.url.split(';')[0].replace('data:',''),data:p.image_url.url.split(',')[1]}
+        }:p)
+      })),...(sysPrompt?{system:sysPrompt}:{})};
+    }else{
+      url='/v1/responses';
+      body={model,input:text||'你好',stream:isStream,temperature:temp,...(sysPrompt?{instructions:sysPrompt}:{})};
+    }
+
+    const res=await fetch(url,{method:'POST',headers,body:JSON.stringify(body)});
+    try{accName=decodeURIComponent(res.headers.get('X-ZCode-Account')||'');}catch{accName=res.headers.get('X-ZCode-Account')||'';}
+    try{mappedModel=decodeURIComponent(res.headers.get('X-ZCode-Model')||model);}catch{mappedModel=res.headers.get('X-ZCode-Model')||model;}
+    if(!res.ok){
+      const errTxt=await res.text();
+      throw new Error(`HTTP ${res.status}: ${errTxt.slice(0,300)}`);
+    }
+
+    if(!isStream){
+      const data=await res.json();
+      ttft=Math.round(performance.now()-t0);
+      if(proto==='openai'){
+        const msg=data.choices?.[0]?.message||{};
+        thinkText=msg.reasoning_content||'';
+        outText=msg.content||JSON.stringify(msg.tool_calls||'');
+      }else if(proto==='anthropic'){
+        for(const b of (data.content||[])){
+          if(b.type==='thinking')thinkText+=b.thinking||'';
+          if(b.type==='text')outText+=b.text||'';
+        }
+      }else{
+        outText=data.output_text||JSON.stringify(data.output||data);
+      }
+      renderBot(botBubble,textNode,thinkText,outText);
+    }else{
+      textNode.textContent='';
+      const reader=res.body.getReader();
+      const dec=new TextDecoder();
+      let buf='';
+      while(true){
+        const {done,value}=await reader.read();
+        if(done)break;
+        buf+=dec.decode(value,{stream:true});
+        let idx;
+        while((idx=buf.indexOf('\n'))>=0){
+          const line=buf.slice(0,idx).trim();
+          buf=buf.slice(idx+1);
+          if(!line.startsWith('data:'))continue;
+          const raw=line.slice(5).trim();
+          if(!raw||raw==='[DONE]')continue;
+          try{
+            const ev=JSON.parse(raw);
+            let piece='', tPiece='';
+            if(proto==='openai'){
+              const d=ev.choices?.[0]?.delta||{};
+              piece=d.content||'';
+              tPiece=d.reasoning_content||'';
+            }else if(proto==='anthropic'){
+              if(ev.type==='content_block_delta'){
+                piece=ev.delta?.text||'';
+                tPiece=ev.delta?.thinking||'';
+              }
+            }else{
+              if(ev.type==='response.output_text.delta')piece=ev.delta||'';
+            }
+            if((piece||tPiece)&&!ttft)ttft=Math.round(performance.now()-t0);
+            if(tPiece)thinkText+=tPiece;
+            if(piece)outText+=piece;
+            renderBot(botBubble,textNode,thinkText,outText);
+          }catch{}
+        }
+      }
+    }
+
+    historyMsgs.push({role:'assistant',content:outText});
+    const totalMs=Math.max(1,Math.round(performance.now()-t0));
+    const meta=document.createElement('div');
+    meta.className='pg-meta';
+    meta.textContent=`模型: ${mappedModel}${accName?' · 账号: '+accName:''} · TTFT: ${ttft||totalMs}ms · 总耗时: ${(totalMs/1000).toFixed(2)}s`;
+    botBubble.appendChild(meta);
+  }catch(err){
+    textNode.textContent='调用失败: '+err.message;
+    botBubble.style.borderColor='#fecaca';
+    botBubble.style.background='#fef2f2';
+    historyMsgs.pop();
+  }finally{
+    sendBtn.disabled=false;
+    document.getElementById('pg-chat').scrollTop=document.getElementById('pg-chat').scrollHeight;
+  }
+}
+
+function renderBot(bubble,textNode,thinkText,outText){
+  let tEl=bubble.querySelector('.pg-think');
+  if(thinkText){
+    if(!tEl){
+      tEl=document.createElement('details');
+      tEl.className='pg-think';
+      tEl.innerHTML='<summary style="cursor:pointer;font-weight:600">思考过程 (Thinking)</summary><div class="think-body" style="margin-top:6px;white-space:pre-wrap"></div>';
+      bubble.insertBefore(tEl,textNode);
+    }
+    tEl.querySelector('.think-body').textContent=thinkText;
+  }
+  textNode.textContent=outText;
+  document.getElementById('pg-chat').scrollTop=document.getElementById('pg-chat').scrollHeight;
+}
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+</script>
+</body>
+</html>

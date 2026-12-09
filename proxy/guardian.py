@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import signal
@@ -46,15 +47,60 @@ from proxy.account_info import (
     update_config_yaml_provider,
 )
 
-FRONTEND_PORT = 8080
-BACKEND_PORT = 8085
+FRONTEND_HOST = os.getenv("ZCODE_GUARDIAN_HOST", "127.0.0.1")
+FRONTEND_PORT = int(os.getenv("ZCODE_GUARDIAN_PORT", "8080"))
+BACKEND_PORT = int(os.getenv("ZCODE_GUARDIAN_BACKEND_PORT", "8085"))
 BACKEND_BASE = f"http://127.0.0.1:{BACKEND_PORT}"
 MAX_HEAL_ATTEMPTS = 4
 
 _backend_proc: subprocess.Popen | None = None
 _backend_lock = asyncio.Lock()
+_backend_client: httpx.AsyncClient | None = None
 _req_counter = 0
 _active_requests = 0
+
+
+def _get_backend_client() -> httpx.AsyncClient:
+    global _backend_client
+    if _backend_client is None or _backend_client.is_closed:
+        _backend_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=25.0, read=None, write=120.0, pool=30.0),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=20),
+        )
+    return _backend_client
+
+
+def _verify_guardian_auth(request: Request) -> JSONResponse | None:
+    """校验网关 API Key（支持主 Key 与多租户子 Key），避免局域网无鉴权裸奔。"""
+    if request.method == "OPTIONS":
+        return None
+    try:
+        from app.store import store
+        gw_key = store.gateway_key()
+        if not gw_key:
+            return None
+        auth = request.headers.get("authorization") or ""
+        token = None
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = (request.headers.get("x-api-key") or "").strip() or None
+        if not token:
+            return JSONResponse(
+                {"error": {"message": "缺少 API Key（请携带 Authorization: Bearer <key> 或 x-api-key）", "type": "auth_error"}},
+                status_code=401,
+            )
+        if hmac.compare_digest(token, gw_key):
+            return None
+        sub_key = store.find_api_key_by_secret(token)
+        if sub_key and sub_key.is_valid():
+            return None
+        return JSONResponse(
+            {"error": {"message": "API Key 无效或已禁用", "type": "auth_error"}},
+            status_code=403,
+        )
+    except Exception:
+        return None
 
 
 def _kill_port(port: int) -> None:
@@ -324,19 +370,39 @@ async def lifespan(app: FastAPI):
     finally:
         task.cancel()
         print("\n正在停止守护网关与后端引擎...", flush=True)
+        global _backend_client
+        if _backend_client is not None and not _backend_client.is_closed:
+            await _backend_client.aclose()
+            _backend_client = None
         _stop_backend_process()
         _kill_port(FRONTEND_PORT)
 
 app = FastAPI(title="ZCode Guardian Self-Healing Gateway", lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
+@app.get("/healthz")
+async def guardian_healthz():
+    running = _backend_proc is not None and _backend_proc.poll() is None
+    return {
+        "status": "ok" if running else "degraded",
+        "frontend_port": FRONTEND_PORT,
+        "backend_port": BACKEND_PORT,
+        "backend_running": running,
+        "active_requests": _active_requests,
+        "total_requests": _req_counter,
+    }
+
+
 @app.get("/v1/models")
-async def get_models():
+async def get_models(request: Request):
     """获取可用模型列表。"""
+    auth_err = _verify_guardian_auth(request)
+    if auth_err is not None:
+        return auth_err
     try:
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            resp = await client.get(f"{BACKEND_BASE}/v1/models")
-            return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+        client = _get_backend_client()
+        resp = await client.get(f"{BACKEND_BASE}/v1/models", timeout=4.0)
+        return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
     except Exception:
         return JSONResponse({
             "object": "list",
@@ -352,9 +418,14 @@ async def get_models():
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"])
 async def proxy_all(request: Request, path: str):
     """核心自愈中继路由：捕获所有上游异常并在网关层自动重试切号，同时输出实时 Token 统计。"""
+    auth_err = _verify_guardian_auth(request)
+    if auth_err is not None:
+        return auth_err
+
     global _req_counter, _active_requests
     _req_counter += 1
     _active_requests += 1
+    stream_handed_off = False
     req_num = _req_counter
     req_time = time.strftime("%H:%M:%S")
 
@@ -381,20 +452,17 @@ async def proxy_all(request: Request, path: str):
 
     try:
         for attempt in range(1, MAX_HEAL_ATTEMPTS + 1):
+            resp = None
             try:
-                client = httpx.AsyncClient(timeout=httpx.Timeout(connect=25.0, read=None, write=120.0, pool=30.0))
+                client = _get_backend_client()
                 req = client.build_request(method, url, headers=headers, content=body_bytes)
                 resp = await client.send(req, stream=is_stream)
 
-                # 遇到 502 / 504 / 500 等上游连接中断或报错时触发自愈切号
-                if resp.status_code in (502, 503, 504, 500, 401):
-                    err_text = ""
+                # 遇到 502 / 503 / 504 / 500 / 401 / 402 / 429 等上游异常时触发自愈切号
+                if resp.status_code in (502, 503, 504, 500, 401, 402, 429):
                     if is_stream:
-                        err_bytes = await resp.aread()
-                        err_text = err_bytes.decode("utf-8", "ignore")
-                    else:
-                        err_text = resp.text
-                    await client.aclose()
+                        await resp.aread()
+                    await resp.aclose()
 
                     if resp.status_code == 502:
                         switch_reason = "上游连接中断 (502 Bad Gateway)"
@@ -402,6 +470,8 @@ async def proxy_all(request: Request, path: str):
                         switch_reason = "上游服务网关超时 (HTTP 504)"
                     elif resp.status_code == 401:
                         switch_reason = "上游凭证已失效 (HTTP 401)"
+                    elif resp.status_code == 402:
+                        switch_reason = "当前账号额度已耗尽 (HTTP 402)"
                     elif resp.status_code == 429:
                         switch_reason = "上游请求频次限流 (HTTP 429)"
                     else:
@@ -425,7 +495,7 @@ async def proxy_all(request: Request, path: str):
                     content = resp.content
                     status_code = resp.status_code
                     resp_headers = dict(resp.headers)
-                    await client.aclose()
+                    await resp.aclose()
 
                     total_tokens = 0
                     try:
@@ -433,7 +503,6 @@ async def proxy_all(request: Request, path: str):
                         u = resp_json.get("usage") or {}
                         total_tokens = u.get("completion_tokens") or u.get("output_tokens") or u.get("total_tokens") or 0
                         if not total_tokens:
-                            # 估算文本 token
                             choices = resp_json.get("choices") or []
                             if choices and isinstance(choices[0], dict):
                                 msg = choices[0].get("message") or {}
@@ -464,7 +533,7 @@ async def proxy_all(request: Request, path: str):
                 except StopAsyncIteration:
                     first_chunk = b""
                 except Exception as stream_err:
-                    await client.aclose()
+                    await resp.aclose()
                     print(f"| #{req_num:03d} | {req_time} | {model_name:<13} | {acc_label} | ⚠️ 流首包读取异常: {stream_err}", flush=True)
                     print(f"  [⚡ 自动自愈] 触发自动换号重试 (第 {attempt}/{MAX_HEAL_ATTEMPTS} 次)...", flush=True)
                     async with _backend_lock:
@@ -477,8 +546,11 @@ async def proxy_all(request: Request, path: str):
 
                 # 首包正常：启动实时 Token 监控与平滑流式传输
                 stream_t0 = time.time()
+                stream_resp = resp
+                stream_handed_off = True
 
                 async def _stream_generator():
+                    global _active_requests
                     nonlocal first_chunk
                     token_count = 0
                     has_yielded = False
@@ -503,7 +575,6 @@ async def proxy_all(request: Request, path: str):
                             _feed(chunk)
                             yield chunk
 
-                            # 实时刷新输出动态（每 0.25 秒刷新一次 token 计数和速率）
                             now = time.time()
                             if now - last_refresh_time >= 0.25:
                                 last_refresh_time = now
@@ -516,24 +587,28 @@ async def proxy_all(request: Request, path: str):
                         final_speed = token_count / total_time
                         print(f"\r| #{req_num:03d} | {req_time} | {model_name:<13} | {acc_label} | ✔ 200 OK 流式完成 (共 {token_count} tokens · 耗时 {total_time:.2f}s · {final_speed:.1f} tok/s)       ", flush=True)
 
-                    except Exception as ex:
+                    except Exception:
                         if has_yielded:
                             yield b'data: {"id":"chatcmpl-healed","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
                             yield b'data: [DONE]\n\n'
-                        total_time = max(0.01, time.time() - stream_t0)
                         print(f"\r| #{req_num:03d} | {req_time} | {model_name:<13} | {acc_label} | ⚠️ 流式中途中断 (已平滑收尾，已输出 {token_count} tokens)       ", flush=True)
                     finally:
-                        await client.aclose()
+                        await stream_resp.aclose()
                         _active_requests = max(0, _active_requests - 1)
 
                 return StreamingResponse(
                     _stream_generator(),
-                    status_code=resp.status_code,
+                    status_code=stream_resp.status_code,
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
                 )
 
             except Exception as conn_err:
+                if resp is not None:
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
                 print(f"| #{req_num:03d} | {req_time} | {model_name:<13} | {acc_label} | ⚠️ 连接异常: {conn_err}", flush=True)
                 print(f"  [⚡ 自动自愈] 触发自动换号重试 (第 {attempt}/{MAX_HEAL_ATTEMPTS} 次)...", flush=True)
                 async with _backend_lock:
@@ -548,11 +623,11 @@ async def proxy_all(request: Request, path: str):
             status_code=502,
         )
     finally:
-        if not is_stream:
+        if not stream_handed_off:
             _active_requests = max(0, _active_requests - 1)
 
 
 if __name__ == "__main__":
     _kill_port(FRONTEND_PORT)
-    uvicorn.run(app, host="0.0.0.0", port=FRONTEND_PORT, log_level="warning")
+    uvicorn.run(app, host=FRONTEND_HOST, port=FRONTEND_PORT, log_level="warning")
 

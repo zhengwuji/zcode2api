@@ -4,7 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>zcode2api · 设置</title>
-  <link href="https://cdn.jsdelivr.net/npm/geist@1.0.0/dist/fonts/geist-sans/style.css" rel="stylesheet">
   <link href="/static/css/app.css?v={{APP_VERSION}}" rel="stylesheet">
 </head>
 <body>
@@ -14,57 +13,119 @@
   <div class="page-hd">
     <div>
       <div class="page-title">设置</div>
-      <div class="page-sub">后台鉴权密钥与网关访问控制</div>
+      <div class="page-sub">鉴权安全、调度策略、全局代理与运维告警通知</div>
     </div>
   </div>
 
-  <div class="settings-card">
-    <div class="section-title" style="margin-bottom:16px">鉴权</div>
+  <div class="settings-card" style="max-width:780px">
+    <div class="section-title" style="margin-bottom:16px">鉴权与调度策略</div>
     <div class="settings-row">
       <label>后台密码</label>
-      <div class="hint">用于登录此管理后台。修改后需用新密码重新登录。</div>
+      <div class="hint">用于登录管理后台（已内置 IP 防爆破限流保护）。修改后自动同步本地登录态。</div>
       <input class="input" id="admin-key" type="text" placeholder="后台密码">
     </div>
     <div class="settings-row">
-      <label>网关 API Key</label>
-      <div class="hint">用于 Cherry Studio、Cursor、NextChat、VS Code 等客户端接入（需携带 <code>Authorization: Bearer &lt;key&gt;</code>）。系统默认已随机生成，您可复制使用，亦可随时修改或重新生成。</div>
+      <label>主网关 API Key</label>
+      <div class="hint">拥有全模型与全账号池访问权限。若需为不同客户端分配限速/限额子 Key，请前往「密钥与路由」。</div>
       <div style="display:flex;gap:8px;margin-top:6px;align-items:center">
         <input class="input" id="gateway-key" type="text" placeholder="sk-zcode2api-..." style="flex:1;font-family:ui-monospace,monospace;font-size:13px">
-        <button type="button" class="dialog-btn" style="background:#f3f4f6;color:#111827;border:1px solid #d1d5db;padding:7px 14px;border-radius:6px;cursor:pointer;font-size:13px;white-space:nowrap" onclick="copyGatewayKeySettings()">复制</button>
-        <button type="button" class="dialog-btn" style="background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;padding:7px 14px;border-radius:6px;cursor:pointer;font-size:13px;white-space:nowrap" onclick="regenerateGatewayKeySettings()">随机生成</button>
+        <button type="button" class="dialog-btn" style="background:#f3f4f6;color:#111827;border:1px solid #d1d5db;padding:7px 14px;border-radius:6px;font-size:13px;white-space:nowrap" onclick="copyGatewayKeySettings()">复制</button>
+        <button type="button" class="dialog-btn" style="background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;padding:7px 14px;border-radius:6px;font-size:13px;white-space:nowrap" onclick="regenerateGatewayKeySettings()">随机生成</button>
       </div>
     </div>
     <div class="settings-row">
+      <label>负载均衡调度策略</label>
+      <div class="hint">控制多账号池请求分发算法，所有策略均保留「模型级剩余额度感知」与「故障自动切换」。</div>
+      <select class="input" id="lb-strategy">
+        <option value="round_robin">round_robin · 经典轮询（均衡分发，默认）</option>
+        <option value="weighted_quota">weighted_quota · 剩余额度加权（大额账号承担更多流量）</option>
+        <option value="least_inflight">least_inflight · 最少并发优先（降低单号 429 概率）</option>
+        <option value="sticky">sticky · 会话粘性路由（同对话固定命中同账号，提升 Prompt Cache）</option>
+        <option value="expire_first">expire_first · 临期优先消耗（优先用完即将到期的体验包）</option>
+      </select>
+    </div>
+    <div class="settings-row">
+      <label>全局上游代理（可选）</label>
+      <div class="hint">支持 HTTP / HTTPS / SOCKS5（如 <code>http://127.0.0.1:7890</code> 或 <code>socks5://127.0.0.1:1080</code>）。单账号若单独配置了代理，将优先使用账号级代理。</div>
+      <input class="input" id="global-proxy" type="text" placeholder="留空表示直连上游">
+    </div>
+    <div class="settings-row">
       <label>额度刷新间隔（秒）</label>
-      <div class="hint">后台自动刷新各账号额度与状态的周期。设为 0 关闭自动刷新（仍可手动刷新）。修改后即时生效。</div>
+      <div class="hint">后台自动刷新各账号额度与状态的周期。设为 0 关闭自动刷新（仍可手动刷新）。</div>
       <input class="input" id="quota-interval" type="number" min="0" step="5" placeholder="60">
     </div>
     <div class="settings-row">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
         <input type="checkbox" id="auto-switch" style="width:16px;height:16px;cursor:pointer">
-        <span style="font-weight:600">失败自动切换账号（故障转移容灾）</span>
+        <span style="font-weight:600">失败自动切换账号 &amp; 模型降级容灾</span>
       </label>
-      <div class="hint">开启后，当调用账号遇到额度耗尽、限流 429、鉴权失败、5xx 错误或接口报错时，在同一次请求中无感自动转移至下一个可用账号继续处理，调用不中断。</div>
+      <div class="hint">开启后，遇到额度耗尽、429 限流、鉴权失败或 5xx 时同次请求自动切号，并支持按路由降级链自动降级到备用模型。</div>
     </div>
     <div class="settings-row">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
         <input type="checkbox" id="auto-claim" style="width:16px;height:16px;cursor:pointer">
         <span style="font-weight:600">自动检测并领取体验套餐配额</span>
       </label>
-      <div class="hint">开启后，系统在定时监控或检测到额度耗尽时自动探测并领取官方免费体验套餐包。</div>
+      <div class="hint">开启后，系统在定时监控或检测到额度耗尽时自动求解无痕验证码并抢领官方体验包。</div>
     </div>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
-      <button onclick="saveSettings()" class="dialog-btn dialog-btn-primary">保存设置</button>
+      <button onclick="saveSettings()" class="dialog-btn dialog-btn-primary">保存基础设置</button>
     </div>
   </div>
 
-  <div class="settings-card">
-    <div class="section-title" style="margin-bottom:12px">使用说明</div>
-    <div class="hint" style="line-height:1.9">
-      · 在「账号池」粘贴 Coding Plan JWT 或 API Key 即可加入轮询。<br>
-      · 请求按 round-robin 自动分发；某账号额度用完或失效会自动切到下一个账号。<br>
-      · 账号额度、套餐状态在「账号池」页实时刷新展示。<br>
-      · 对话端点：支持标准 OpenAI 协议（<code>/v1/chat/completions</code>）与 Anthropic 协议（<code>/v1/messages</code>）。
+  <!-- Webhook 告警配置 -->
+  <div class="settings-card" style="max-width:780px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+      <div class="section-title">Webhook 运维告警通知</div>
+      <button type="button" class="btn btn-ghost" onclick="testWebhook()">发送测试通知</button>
+    </div>
+    <div class="settings-row">
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="wh-enabled" style="width:16px;height:16px;cursor:pointer">
+        <span style="font-weight:600">启用 Webhook 实时告警（内置 5 分钟同类防抖）</span>
+      </label>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px">
+      <div class="settings-row" style="margin-bottom:0">
+        <label>全池低额度告警阈值 (tokens)</label>
+        <input class="input" id="wh-threshold" type="number" min="0" step="100000" placeholder="500000">
+      </div>
+      <div class="settings-row" style="margin-bottom:0">
+        <label>JWT 临期预警天数</label>
+        <input class="input" id="wh-jwt-days" type="number" min="1" max="30" placeholder="3">
+      </div>
+    </div>
+    <div class="settings-row">
+      <label>订阅事件</label>
+      <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:4px;font-size:12.5px">
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500"><input type="checkbox" class="wh-ev" value="quota_low"> 额度低于阈值</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500"><input type="checkbox" class="wh-ev" value="account_invalid"> 账号凭证失效</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500"><input type="checkbox" class="wh-ev" value="jwt_expiring"> JWT 即将过期</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500"><input type="checkbox" class="wh-ev" value="auto_claim_success"> 自动领包成功</label>
+        <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500"><input type="checkbox" class="wh-ev" value="all_exhausted"> 全池耗尽不可用</label>
+      </div>
+    </div>
+
+    <div class="settings-row">
+      <label>推送目标通道</label>
+      <div id="wh-targets-list" style="display:grid;gap:8px;margin-top:4px"></div>
+      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+        <input class="input" id="wh-new-name" placeholder="通道名称（如 飞书运维群）" style="width:160px">
+        <select class="input" id="wh-new-type" style="width:130px">
+          <option value="feishu">飞书机器人</option>
+          <option value="dingtalk">钉钉机器人</option>
+          <option value="wecom">企业微信</option>
+          <option value="bark">Bark 推送</option>
+          <option value="telegram">Telegram Bot</option>
+          <option value="generic">通用 JSON</option>
+        </select>
+        <input class="input" id="wh-new-url" placeholder="https://..." style="flex:1;min-width:200px">
+        <button type="button" class="btn btn-ghost" onclick="addWebhookTarget()">+ 添加</button>
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button onclick="saveWebhooks()" class="dialog-btn dialog-btn-primary">保存告警配置</button>
     </div>
   </div>
 </main>
@@ -73,6 +134,8 @@
 <script src="/static/js/toast.js?v={{APP_VERSION}}"></script>
 <script src="/static/js/header.js?v={{APP_VERSION}}"></script>
 <script>
+let whTargets=[];
+
 (async()=>{
   await renderAdminHeader();
   const key=await adminKey.get();
@@ -88,34 +151,68 @@ async function load(){
     document.getElementById('quota-interval').value=d.quota_refresh_interval??60;
     document.getElementById('auto-switch').checked=d.auto_switch??true;
     document.getElementById('auto-claim').checked=d.auto_claim??true;
+    document.getElementById('lb-strategy').value=d.lb_strategy||'round_robin';
+    document.getElementById('global-proxy').value=d.global_proxy||'';
+
+    const wh=d.webhooks||{};
+    document.getElementById('wh-enabled').checked=!!wh.enabled;
+    document.getElementById('wh-threshold').value=wh.low_quota_threshold??500000;
+    document.getElementById('wh-jwt-days').value=wh.jwt_warn_days??3;
+    const evSet=new Set(wh.events||[]);
+    document.querySelectorAll('.wh-ev').forEach(el=>el.checked=evSet.has(el.value));
+    whTargets=Array.isArray(wh.targets)?wh.targets:[];
+    renderWhTargets();
   }catch(e){showToast('加载失败: '+e.message,'error');}
+}
+
+function renderWhTargets(){
+  const box=document.getElementById('wh-targets-list');
+  if(!whTargets.length){
+    box.innerHTML='<div style="font-size:12px;color:#999;padding:8px 0">暂未添加推送目标</div>';
+    return;
+  }
+  box.innerHTML=whTargets.map((t,idx)=>`
+    <div style="display:flex;align-items:center;gap:8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:12px">
+      <input type="checkbox" ${t.enabled!==false?'checked':''} onchange="whTargets[${idx}].enabled=this.checked">
+      <span class="badge badge-jwt">${esc(t.type||'generic')}</span>
+      <strong style="min-width:80px">${esc(t.name||'Webhook')}</strong>
+      <span style="flex:1;font-family:ui-monospace,monospace;color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(t.url)}">${esc(t.url)}</span>
+      <button type="button" class="btn btn-danger" style="height:26px;padding:0 10px;font-size:11px" onclick="removeWhTarget(${idx})">删除</button>
+    </div>`).join('');
+}
+
+function addWebhookTarget(){
+  const name=document.getElementById('wh-new-name').value.trim()||'Webhook';
+  const type=document.getElementById('wh-new-type').value;
+  const url=document.getElementById('wh-new-url').value.trim();
+  if(!url)return showToast('请输入 Webhook URL','error');
+  whTargets.push({name,type,url,enabled:true});
+  document.getElementById('wh-new-name').value='';
+  document.getElementById('wh-new-url').value='';
+  renderWhTargets();
+}
+
+function removeWhTarget(idx){
+  whTargets.splice(idx,1);
+  renderWhTargets();
 }
 
 async function copyGatewayKeySettings(){
   const val=document.getElementById('gateway-key').value.trim();
   if(!val)return showToast('API Key 为空','error');
-  try{
-    await navigator.clipboard.writeText(val);
-    showToast('API Key 已复制到剪贴板','success');
-  }catch(e){
-    const inp=document.getElementById('gateway-key');
-    inp.select();
-    document.execCommand('copy');
-    showToast('API Key 已复制','success');
-  }
+  try{await navigator.clipboard.writeText(val);showToast('API Key 已复制到剪贴板','success');}
+  catch{const inp=document.getElementById('gateway-key');inp.select();document.execCommand('copy');showToast('API Key 已复制','success');}
 }
 
 async function regenerateGatewayKeySettings(){
-  if(!confirm('确定要随机重新生成网关 API Key 吗？重新生成后请记得在各客户端同步更新。'))return;
+  if(!confirm('确定要随机重新生成主网关 API Key 吗？重新生成后请同步更新客户端。'))return;
   try{
     const res=await api('POST','/settings/regenerate-key');
     if(res&&res.gateway_key){
       document.getElementById('gateway-key').value=res.gateway_key;
       showToast('已随机生成并保存新 API Key','success');
     }
-  }catch(e){
-    showToast('生成失败: '+e.message,'error');
-  }
+  }catch(e){showToast('生成失败: '+e.message,'error');}
 }
 
 async function saveSettings(){
@@ -124,15 +221,39 @@ async function saveSettings(){
   const quota_refresh_interval=parseInt(document.getElementById('quota-interval').value,10);
   const auto_switch=document.getElementById('auto-switch').checked;
   const auto_claim=document.getElementById('auto-claim').checked;
+  const lb_strategy=document.getElementById('lb-strategy').value;
+  const global_proxy=document.getElementById('global-proxy').value.trim();
   if(!admin_key)return showToast('后台密码不能为空','error');
   if(!gateway_key)return showToast('网关 API Key 不能为空','error');
   if(isNaN(quota_refresh_interval)||quota_refresh_interval<0)return showToast('刷新间隔必须是非负整数','error');
   try{
-    await api('PUT','/settings',{admin_key,gateway_key,quota_refresh_interval,auto_switch,auto_claim});
-    await adminKey.set(admin_key);   // 同步本地保存，避免改密后被登出
-    showToast('已保存','success');
+    await api('PUT','/settings',{admin_key,gateway_key,quota_refresh_interval,auto_switch,auto_claim,lb_strategy,global_proxy});
+    await adminKey.set(admin_key);
+    showToast('基础设置已保存','success');
   }catch(e){showToast('保存失败: '+e.message,'error');}
 }
+
+async function saveWebhooks(){
+  const enabled=document.getElementById('wh-enabled').checked;
+  const low_quota_threshold=parseInt(document.getElementById('wh-threshold').value,10)||0;
+  const jwt_warn_days=parseInt(document.getElementById('wh-jwt-days').value,10)||3;
+  const events=[...document.querySelectorAll('.wh-ev:checked')].map(el=>el.value);
+  try{
+    await api('PUT','/webhooks',{enabled,low_quota_threshold,jwt_warn_days,events,targets:whTargets});
+    showToast('告警配置已保存','success');
+  }catch(e){showToast('保存失败: '+e.message,'error');}
+}
+
+async function testWebhook(){
+  await saveWebhooks();
+  try{
+    const d=await api('POST','/webhooks/test',{});
+    if(d.ok)showToast('测试告警推送成功！','success');
+    else showToast('测试推送未全部成功: '+(d.message||JSON.stringify(d.results)),'error');
+  }catch(e){showToast('测试失败: '+e.message,'error');}
+}
+
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 </script>
 </body>
 </html>

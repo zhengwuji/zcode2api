@@ -12,6 +12,14 @@ data_test
 .env
 *.env
 zcode_oauth_result.json
+*.pid
+*.port
+
+# ── Windows 专用二进制与脚本（避免 Linux 镜像白白膨胀 91MB+）──
+proxy
+*.exe
+*.bat
+*.ps1
 
 # ── 依赖与缓存（镜像内重新安装）──
 captcha_node/node_modules
@@ -23,7 +31,9 @@ venv
 .pytest_cache
 .mypy_cache
 
-# ── 旧实现 / 杂项 ──
+# ── 旧实现 / 测试 / 杂项 ──
 js-code
+tests
+scratch
 .vscode
 .idea

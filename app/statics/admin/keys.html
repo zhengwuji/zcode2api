@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>zcode2api · 密钥与路由</title>
+  <link href="/static/css/app.css?v={{APP_VERSION}}" rel="stylesheet">
+</head>
+<body>
+<div id="admin-header" data-active="/admin/keys"></div>
+
+<main class="admin-main">
+  <div class="page-hd">
+    <div>
+      <div class="page-title">多租户子密钥 &amp; 模型路由中心</div>
+      <div class="page-sub">签发独立限速/限额/分组隔离的客户端 API Key，并配置自定义模型别名与全池耗尽降级链</div>
+    </div>
+    <div class="page-actions">
+      <button onclick="openCreateKey()" class="page-action-btn page-action-btn-primary">+ 新建子 API Key</button>
+    </div>
+  </div>
+
+  <!-- 子密钥表 -->
+  <div class="section-head" style="margin-top:0">
+    <div class="section-title">多租户子密钥 <span class="section-count-badge" id="keys-count">0</span></div>
+    <span class="section-meta">所有子 Key 均可直接用于 /v1/chat/completions · /v1/messages · /v1/responses</span>
+  </div>
+  <div class="table-card" style="margin-bottom:28px">
+    <table>
+      <thead>
+        <tr>
+          <th>名称</th>
+          <th>密钥 (API Key)</th>
+          <th>允许模型</th>
+          <th>路由分组</th>
+          <th class="table-center">RPM 限速</th>
+          <th class="table-center">Token 用量 / 上限</th>
+          <th class="table-center">状态</th>
+          <th>操作</th>
+        </tr>
+      </thead>
+      <tbody id="keys-tbody"></tbody>
+    </table>
+  </div>
+
+  <!-- 模型别名与降级链 -->
+  <div class="section-head">
+    <div class="section-title">自定义模型别名映射 &amp; 自动降级链</div>
+    <div style="display:flex;gap:8px">
+      <button onclick="resetRoutes()" class="btn btn-ghost" style="height:30px;font-size:12px">恢复默认</button>
+      <button onclick="saveRoutes()" class="btn btn-primary" style="height:30px;font-size:12px">保存路由配置</button>
+    </div>
+  </div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+    <div class="settings-card" style="max-width:none;margin:0">
+      <div class="section-title" style="margin-bottom:10px">模型别名映射 (Alias → 上游模型)</div>
+      <div class="hint" style="margin-bottom:10px">每行一条 <code>别名=目标模型</code>，大小写不敏感。例如让 Cursor/Claude Code 请求 <code>claude-sonnet-4-5</code> 自动路由到 <code>GLM-5.3</code>。</div>
+      <textarea class="input" id="routes-aliases" rows="12" style="font-family:ui-monospace,monospace;font-size:12px"></textarea>
+    </div>
+    <div class="settings-card" style="max-width:none;margin:0">
+      <div class="section-title" style="margin-bottom:10px">全池耗尽自动降级链 (主模型 → 备选序列)</div>
+      <div class="hint" style="margin-bottom:10px">每行一条 <code>主模型=备选1,备选2</code>。当主模型在所有账号均无额度时，自动降级到备选模型保证业务不中断。</div>
+      <textarea class="input" id="routes-fallbacks" rows="12" style="font-family:ui-monospace,monospace;font-size:12px"></textarea>
+    </div>
+  </div>
+</main>
+
+<!-- 新建子密钥 Modal -->
+<div class="modal-overlay" id="modal-key">
+  <div class="modal" style="max-width:500px">
+    <div class="modal-title">创建多租户子 API Key</div>
+    <div class="dialog-body">
+      <div class="dialog-field"><span class="dialog-label">名称</span><input class="input" id="k-name" placeholder="例如：Cursor 专用 / 团队成员 A"></div>
+      <div class="dialog-field"><span class="dialog-label">模型</span><input class="input" id="k-models" placeholder="留空不限；多个用逗号分隔，如 GLM-5.3,GLM-5.3-Flash"></div>
+      <div class="dialog-field"><span class="dialog-label">分组</span><input class="input" id="k-groups" placeholder="留空不限；多个用逗号分隔，如 default,paid"></div>
+      <div class="dialog-field"><span class="dialog-label">限速</span><input class="input" id="k-rpm" type="number" min="0" value="0" placeholder="每分钟最大请求数 (0=不限)"></div>
+      <div class="dialog-field"><span class="dialog-label">限额</span><input class="input" id="k-tokens" type="number" min="0" value="0" placeholder="总 Token 配额上限 (0=不限)"></div>
+      <div class="dialog-field"><span class="dialog-label">备注</span><input class="input" id="k-note" placeholder="可选说明"></div>
+    </div>
+    <div class="dialog-actions">
+      <button onclick="closeModal('modal-key')" class="dialog-btn">取消</button>
+      <button onclick="doCreateKey()" class="dialog-btn dialog-btn-primary">生成并保存</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/js/auth.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/toast.js?v={{APP_VERSION}}"></script>
+<script src="/static/js/header.js?v={{APP_VERSION}}"></script>
+<script>
+(async()=>{
+  await renderAdminHeader();
+  const key=await adminKey.get();
+  if(!key||!await verifyKey(ADMIN_API+'/verify',key).catch(()=>false))return location.href='/admin/login';
+  loadKeys();
+  loadRoutes();
+})();
+
+async function loadKeys(){
+  try{
+    const d=await api('GET','/keys?reveal=true');
+    const list=d.keys||[];
+    document.getElementById('keys-count').textContent=String(list.length);
+    const tb=document.getElementById('keys-tbody');
+    if(!list.length){
+      tb.innerHTML='<tr><td colspan="8" class="empty-state">尚未创建多租户子密钥（当前可使用「设置」页中的主网关 Key）</td></tr>';
+      return;
+    }
+    tb.innerHTML=list.map(k=>`<tr>
+      <td><strong>${esc(k.name)}</strong>${k.note?`<div style="font-size:11px;color:#888">${esc(k.note)}</div>`:''}</td>
+      <td class="tok"><span>${esc(k.key_masked)}</span> <button class="guide-copy-btn" onclick="copyText('${esc(k.key)}')">复制</button></td>
+      <td style="font-size:12px">${k.allowed_models?.length?esc(k.allowed_models.join(', ')):'<span style="color:#888">全部</span>'}</td>
+      <td style="font-size:12px">${k.allowed_groups?.length?esc(k.allowed_groups.join(', ')):'<span style="color:#888">全部分组</span>'}</td>
+      <td class="table-center" style="font-size:12px">${k.rpm_limit?k.rpm_limit+' /m':'不限'}</td>
+      <td class="table-center" style="font-size:12px;font-variant-numeric:tabular-nums">${(k.used_tokens||0).toLocaleString()} / ${k.max_tokens?k.max_tokens.toLocaleString():'∞'}</td>
+      <td class="table-center"><span class="badge ${k.is_valid?'badge-active':'badge-disabled'}">${k.is_valid?'生效':'停用/耗尽'}</span></td>
+      <td>
+        <div style="display:flex;gap:6px">
+          <button class="guide-copy-btn" onclick="toggleKey('${k.id}',${!k.enabled})">${k.enabled?'禁用':'启用'}</button>
+          <button class="guide-copy-btn" onclick="resetKeyUsage('${k.id}')">清零</button>
+          <button class="guide-copy-btn" style="color:#dc2626;background:#fef2f2" onclick="delKey('${k.id}')">删除</button>
+        </div>
+      </td>
+    </tr>`).join('');
+  }catch(e){showToast('加载子密钥失败: '+e.message,'error');}
+}
+
+function openCreateKey(){
+  document.getElementById('k-name').value='';
+  document.getElementById('k-models').value='';
+  document.getElementById('k-groups').value='';
+  document.getElementById('k-rpm').value='0';
+  document.getElementById('k-tokens').value='0';
+  document.getElementById('k-note').value='';
+  document.getElementById('modal-key').classList.add('open');
+}
+function closeModal(id){document.getElementById(id).classList.remove('open');}
+
+async function doCreateKey(){
+  const name=document.getElementById('k-name').value.trim();
+  if(!name)return showToast('请输入密钥名称','error');
+  const allowed_models=document.getElementById('k-models').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const allowed_groups=document.getElementById('k-groups').value.split(',').map(s=>s.trim()).filter(Boolean);
+  const rpm_limit=parseInt(document.getElementById('k-rpm').value,10)||0;
+  const max_tokens=parseInt(document.getElementById('k-tokens').value,10)||0;
+  const note=document.getElementById('k-note').value.trim();
+  try{
+    const d=await api('POST','/keys',{name,allowed_models,allowed_groups,rpm_limit,max_tokens,note});
+    closeModal('modal-key');
+    showToast('已生成子密钥: '+d.key.key,'success');
+    loadKeys();
+  }catch(e){showToast('创建失败: '+e.message,'error');}
+}
+
+async function toggleKey(id, enabled){
+  try{await api('PUT','/keys/'+id,{enabled});showToast(enabled?'已启用':'已禁用','info');loadKeys();}
+  catch(e){showToast('操作失败: '+e.message,'error');}
+}
+async function resetKeyUsage(id){
+  try{await api('PUT','/keys/'+id,{reset_usage:true});showToast('已清零用量计数','success');loadKeys();}
+  catch(e){showToast('操作失败: '+e.message,'error');}
+}
+async function delKey(id){
+  if(!confirm('确定删除此子密钥？'))return;
+  try{await api('DELETE','/keys/'+id);showToast('已删除','success');loadKeys();}
+  catch(e){showToast('删除失败: '+e.message,'error');}
+}
+
+async function loadRoutes(){
+  try{
+    const d=await api('GET','/routes');
+    const r=d.routes||{aliases:{},fallbacks:{}};
+    document.getElementById('routes-aliases').value=Object.entries(r.aliases||{}).map(([k,v])=>`${k}=${v}`).join('\n');
+    document.getElementById('routes-fallbacks').value=Object.entries(r.fallbacks||{}).map(([k,v])=>`${k}=${(v||[]).join(',')}`).join('\n');
+  }catch(e){showToast('加载路由失败: '+e.message,'error');}
+}
+
+async function saveRoutes(){
+  const aliases={};
+  document.getElementById('routes-aliases').value.split('\n').forEach(line=>{
+    const idx=line.indexOf('=');
+    if(idx>0){
+      const k=line.slice(0,idx).trim(),v=line.slice(idx+1).trim();
+      if(k&&v)aliases[k]=v;
+    }
+  });
+  const fallbacks={};
+  document.getElementById('routes-fallbacks').value.split('\n').forEach(line=>{
+    const idx=line.indexOf('=');
+    if(idx>0){
+      const k=line.slice(0,idx).trim(),v=line.slice(idx+1).split(',').map(s=>s.trim()).filter(Boolean);
+      if(k&&v.length)fallbacks[k]=v;
+    }
+  });
+  try{
+    await api('PUT','/routes',{aliases,fallbacks});
+    showToast('模型路由与降级链已保存生效','success');
+  }catch(e){showToast('保存失败: '+e.message,'error');}
+}
+
+async function resetRoutes(){
+  if(!confirm('确定恢复默认模型别名与降级链？'))return;
+  try{await api('POST','/routes/reset');showToast('已恢复默认路由','success');loadRoutes();}
+  catch(e){showToast('恢复失败: '+e.message,'error');}
+}
+
+function copyText(t){navigator.clipboard.writeText(t).then(()=>showToast('已复制','success')).catch(()=>showToast('复制失败','error'));}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+</script>
+</body>
+</html>

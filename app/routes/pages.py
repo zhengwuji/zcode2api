@@ -1,15 +1,30 @@
-"""页面路由：登录、账号管理、设置。"""
+"""页面路由：登录、账号池、监控看板、Playground、密钥与路由、设置。"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from .. import settings
 
 router = APIRouter()
 
 _TOKEN = "{{APP_VERSION}}"
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+    'stroke="#111" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/>'
+    '<path d="m2 12 10 5 10-5"/></svg>'
+)
+
+
+@router.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    return Response(
+        content=_FAVICON_SVG,
+        media_type="image/svg+xml",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 def _html(name: str) -> HTMLResponse:
@@ -38,6 +53,21 @@ async def admin_login():
 @router.get("/admin/accounts", include_in_schema=False)
 async def admin_accounts():
     return _html("accounts.html")
+
+
+@router.get("/admin/dashboard", include_in_schema=False)
+async def admin_dashboard():
+    return _html("dashboard.html")
+
+
+@router.get("/admin/playground", include_in_schema=False)
+async def admin_playground():
+    return _html("playground.html")
+
+
+@router.get("/admin/keys", include_in_schema=False)
+async def admin_keys():
+    return _html("keys.html")
 
 
 @router.get("/admin/settings", include_in_schema=False)
